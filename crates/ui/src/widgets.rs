@@ -1066,6 +1066,8 @@ pub fn menu<R>(trigger: &Response, min_width: f32, add: impl FnOnce(&mut Ui) -> 
 pub struct DialogOut {
     /// Escape, the close button or a click on the backdrop: the caller closes it.
     pub close: bool,
+    /// `close` came from a click on the backdrop.
+    pub backdrop: bool,
 }
 
 /// `Dialog`: a modal card 12 % from the top over a dimmed backdrop. Escape, the close button
@@ -1132,14 +1134,18 @@ pub fn dialog(
                 ui.painter().hline(r.x_range(), r.top(), Stroke::new(1.0, t.border));
                 Frame::new().inner_margin(Margin::symmetric(16, 11)).show(ui, |ui| {
                     ui.set_width(width - 32.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // A fixed height: centred in whatever is left, the buttons would hold the
+                    // card at its tallest and sink when its body gets shorter.
+                    let size = vec2(width - 32.0, Size::Md.height());
+                    ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         f(ui)
                     });
                 });
             }
         });
-    DialogOut { close: close || resp.should_close() }
+    let backdrop = !close && resp.backdrop_response.clicked();
+    DialogOut { close: close || resp.should_close(), backdrop }
 }
 
 /// What [`confirm`] returned this frame.
@@ -1254,7 +1260,8 @@ pub fn notice(ui: &mut Ui, msg: &str, tone: impl Into<Tone>) {
         .show(ui, |ui| {
             // inner width + margins + the 1 px stroke on both sides = the row's width
             ui.set_width(w - 26.0);
-            wrap_text(ui, msg, style::body(12.5), fg);
+            let r = wrap_text(ui, msg, style::body(12.5), fg);
+            name(ui, &r, msg);
         });
 }
 

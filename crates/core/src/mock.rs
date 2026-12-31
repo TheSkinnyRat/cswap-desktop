@@ -9,17 +9,17 @@
 //! (move and swap renumber) and push [`Event::Accounts`], like the driver's refresh.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 
-use crate::api::{Cswap, Event, EventSink, Pending, Updates};
+use crate::api::{Cswap, Event, EventSink, Pending, SignIn, SignInInput, Updates};
 use crate::format::{iso_from_ms, now_ms};
 use crate::settings::{AppSettings, SettingsEdit};
 use crate::types::*;
 
 /// The version the mock's binary reports, as `test/fake-cswap` does.
-pub const MOCK_CSWAP_VERSION: &str = "0.25.0";
+pub const MOCK_CSWAP_VERSION: &str = "1.9.0";
 
 struct State {
     payload: Option<ListPayload>,
@@ -33,10 +33,15 @@ struct State {
     next_log_id: u64,
     binary: Option<CswapBinaryInfo>,
     mappings: Vec<Mapping>,
+    /// `claude.disableAccountDialog`.
+    account_dialog_off: bool,
 }
 
+/// The link the mock's sign-in hands out.
+pub const MOCK_SIGN_IN_LINK: &str = "https://claude.ai/oauth/authorize?code=true&state=mock";
+
 pub struct MockCswap {
-    st: Mutex<State>,
+    st: Arc<Mutex<State>>,
     sink: EventSink,
     now_ms: i64,
     /// Built with [`MockCswap::at`]: every stamp uses `now_ms`, so renders repeat exactly.
@@ -264,8 +269,9 @@ impl MockCswap {
                     account: None,
                 },
             ],
+            account_dialog_off: false,
         };
-        Self { st: Mutex::new(st), sink, now_ms: now, fixed: true }
+        Self { st: Arc::new(Mutex::new(st)), sink, now_ms: now, fixed: true }
     }
 
     /// The `now` the fixture was built against.
@@ -476,6 +482,47 @@ impl Cswap for MockCswap {
         ok_out("Added Account 6")
     }
 
+    /// Takes any code of the page's `code#state` shape: slot 7 for a new account, the
+    /// target itself (its login good for a month) for one signed in to again. Everything
+    /// else is refused, in Claude Code's words.
+    fn sign_in(&self, target: Option<&str>) -> SignIn {
+        let mut args = vec!["login"];
+        args.extend(target);
+        self.record(&mut self.lock(), &args);
+        let (fill, done) = Pending::channel(self.sink.waker());
+        let fill = Mutex::new(Some(fill));
+        let (st, sink, now) = (self.st.clone(), self.sink.clone(), self.now_ms);
+        let target = target.map(str::to_owned);
+        SignIn::new(Pending::ready(MOCK_SIGN_IN_LINK.into()), done, move |input| {
+            let Some(fill) = fill.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+            let SignInInput::Code(code) = input else { return };
+            if !code.contains('#') {
+                return fill.fill(Err(CswapError::new(
+                    "SignInError",
+                    "That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Nothing was changed.",
+                )));
+            }
+            let (message, state) = {
+                let mut st = st.lock().unwrap_or_else(|e| e.into_inner());
+                let p = st.payload.get_or_insert_with(|| ListPayload { schema_version: 1, ..Default::default() });
+                let message = match p.accounts.iter_mut().find(|a| target.as_deref().is_some_and(|t| matches(a, t))) {
+                    Some(a) => {
+                        a.usage_status = "ok".into();
+                        a.login_expires_at = Some(iso_from_ms(now + 30 * 86_400_000));
+                        format!("Updated credentials for Account {} ({}).", a.number, a.email)
+                    }
+                    None => {
+                        p.accounts.push(account(7, "new@example.com"));
+                        "Added Account 7: new@example.com [personal]".to_owned()
+                    }
+                };
+                (message, state_of(&st, now))
+            };
+            sink.send(Event::Accounts(state));
+            fill.fill(Ok(SignInResult { stored: true, message }));
+        })
+    }
+
     fn remove_account(&self, target: &str) -> Pending<CsResult<PlainOutput>> {
         let r = self.mutate(&["remove", target], |list| {
             let before = list.len();
@@ -579,6 +626,7 @@ impl Cswap for MockCswap {
             is_set,
             extra: Default::default(),
         };
+        let dialog_off = self.lock().account_dialog_off;
         Pending::ready(Ok(ConfigPayload {
             schema_version: 1,
             path: "/home/you/.local/share/claude-swap/settings.json".into(),
@@ -591,6 +639,7 @@ impl Cswap for MockCswap {
                 set("autoswitch.includeApiKeyAccounts", json!(false), false),
                 set("autoswitch.unhealthyTicks", json!(3), false),
                 set("autoswitch.model", json!("Fable"), true),
+                set("claude.disableAccountDialog", json!(dialog_off), dialog_off),
                 set("ui.theme", json!("auto"), false),
             ],
             extra: Default::default(),
@@ -602,6 +651,9 @@ impl Cswap for MockCswap {
         match value {
             Some(v) => self.record(&mut st, &["config", "set", key, v]),
             None => self.record(&mut st, &["config", "unset", key]),
+        }
+        if key == "claude.disableAccountDialog" {
+            st.account_dialog_off = value == Some("true");
         }
         ok_out("ok")
     }
@@ -841,7 +893,7 @@ mod tests {
         let chips: Vec<_> = fixture_payload(now)
             .accounts
             .iter()
-            .map(|a| crate::view::login_expiry(a, now, 0).map(|l| l.chip.map(|(t, _)| t)))
+            .map(|a| crate::view::login_expiry(a, now, 0, false).map(|l| l.chip.map(|(t, _)| t)))
             .collect();
         let c = |t: &str| Some(Some(t.to_owned()));
         assert_eq!(chips, [c("login 3d 5h"), Some(None), None, None, c("login expired"), Some(None)]);

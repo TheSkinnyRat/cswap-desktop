@@ -33,12 +33,12 @@ On macOS the first launch is blocked as coming from an unidentified developer: o
 
 To keep Claude Swap out of the Dock on macOS, set **Settings → Appearance & behaviour → Show in Dock** to *Never* (menu bar only) or *While the window is open*; it takes effect at once.
 
-**3. Add your first account** — log into Claude Code (`claude`, then `/login`), then **Add account → From the current Claude login**. Repeat for each account you want to keep.
+**3. Add your accounts** — if Claude Code is already signed in, **Add account → From current Claude login** keeps that one. For every other account, **Add account → Sign in to another account**: open the link in a private window, sign in, paste the code back. The account you are using stays signed in (needs cswap 1.6 or newer).
 
 ## What it does
 
 - **Accounts** — the active account on top with large 5-hour and 7-day rings, its per-model weekly limits and a one-line forecast from cswap's pace ("at this pace the week lasts until it resets"); under it **Best next**, the account `cswap switch --strategy best` would pick, one click away. Then every other account, ready ones first (Ready, Limited, Held out, Re-login needed), as rows with bars (click a row for its per-model limits) or as tiles with rings. Reset countdowns, a pace marker showing where an evenly-spread week would be, subscription (Pro / Max 5x / Max 20x / Team · Max 5x, and whether it was canceled or has lapsed) and login expiry. Switch with one click, rotate to the next / best / next-available account, or hit <kbd>Ctrl</kbd>+<kbd>K</kbd> and type.
-- **Add / remove** — from the current Claude Code login, or from a setup-token / API key (handed to cswap over stdin, never on the command line). Aliases, slot moves and swaps, disable / enable (hold an account out of rotation).
+- **Add / remove** — sign in to another account without leaving the one you use, or add the current Claude Code login, or register a setup-token / API key (handed to cswap over stdin, never on the command line). Aliases, slot moves and swaps, disable / enable (hold an account out of rotation).
 - **Auto-switch** — runs `cswap auto --json` as a child process, shows its event stream live, edits cswap's own settings (`threshold`, `strategy`, `model`, …) and sends a desktop notification when it switches. **Check now** runs a single `cswap auto --once` tick.
 - **Session mode** — open a terminal running `cswap run <slot>` from an account's menu or straight from a mapped directory, choosing where it starts (that terminal only; the default login is untouched).
 - **Token diagnostics** — `cswap list --token-status` in a dialog when a token misbehaves.

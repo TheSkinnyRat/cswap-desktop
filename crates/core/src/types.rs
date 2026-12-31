@@ -409,6 +409,36 @@ pub struct CswapBinaryInfo {
     pub candidates: Vec<String>,
 }
 
+/// The first cswap whose `login` the app wraps. `cswap login` arrived in 1.3, but until 1.6
+/// signing in again could keep the refused login instead of storing the new one.
+pub const SIGN_IN_SINCE: (u32, u32) = (1, 6);
+
+impl CswapBinaryInfo {
+    /// Whether the detected cswap is at least `major.minor`; no version is "no".
+    pub fn at_least(&self, (major, minor): (u32, u32)) -> bool {
+        let Some(v) = &self.version else { return false };
+        let mut parts = v.split('.').map(|p| p.parse::<u32>().ok());
+        match (parts.next().flatten(), parts.next().flatten()) {
+            (Some(a), Some(b)) => (a, b) >= (major, minor),
+            _ => false,
+        }
+    }
+}
+
+/// [`CswapError::kind`] of a question cswap asked and got no "yes" to: nothing changed, and
+/// the message is the question.
+pub const NEEDS_CONFIRM: &str = "NeedsConfirm";
+
+/// How a `cswap login` that ran to its end left the account list. cswap also exits 0 when
+/// it deliberately stored nothing (the sign-in came back as the account in use), so
+/// "finished" and "stored" are told apart.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SignInResult {
+    pub stored: bool,
+    /// cswap's own words.
+    pub message: String,
+}
+
 /// The plan label remembered per account email (`plans.json` in the app's data dir):
 /// read from Claude Code's live credential file while that account was active, so a
 /// switched-away account keeps its last known plan.
@@ -545,5 +575,14 @@ mod tests {
         let p: ListPayload = serde_json::from_str(list).unwrap();
         assert_eq!(p.accounts.len(), 4);
         assert!(p.accounts.iter().all(|a| a.plan.is_none()));
+    }
+
+    // 1.10 is newer than 1.6: compared as numbers, not as text.
+    #[test]
+    fn cswap_versions_compare_numerically() {
+        let at_least = |v: &str| CswapBinaryInfo { version: Some(v.into()), ..Default::default() }.at_least((1, 6));
+        assert!(at_least("1.6.0") && at_least("1.10.0") && at_least("2.0.0rc1"));
+        assert!(!at_least("1.5.9") && !at_least("0.25.0") && !at_least("unknown"));
+        assert!(!CswapBinaryInfo::default().at_least((1, 6)));
     }
 }

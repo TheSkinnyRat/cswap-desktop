@@ -141,7 +141,7 @@ impl Cli {
         out
     }
 
-    fn record(&self, args: Vec<String>, out: &RawOutcome) {
+    pub fn record(&self, args: Vec<String>, out: &RawOutcome) {
         let cap = |s: &str| (!s.is_empty()).then(|| s.chars().take(LOG_STREAM_CAP).collect::<String>());
         let entry = CommandLogEntry {
             id: self.seq.fetch_add(1, Ordering::Relaxed) + 1,
@@ -201,8 +201,9 @@ impl Cli {
             args.extend(["--alias", a]);
         }
         // `add --slot N` asks "Overwrite slot N? [y/N]" when N is taken; answer on stdin.
+        // cswap >= 1.9 also asks when the account lives in another slot, which `add` empties.
         let stdin = if o.overwrite { "y\n" } else { "n\n" };
-        plain(&self.run(&args, RunOptions { stdin: Some(stdin), timeout: DEFAULT_TIMEOUT }).await)
+        plain(&self.run(&args, RunOptions { stdin: Some(stdin), timeout: DEFAULT_TIMEOUT }).await).and_then(declined)
     }
     pub async fn add_token(&self, o: &AddTokenOptions) -> CsResult<PlainOutput> {
         let slot = o.slot.map(|s| s.to_string());
@@ -215,7 +216,7 @@ impl Cli {
         }
         // The token goes on stdin line 1 (never argv), the overwrite answer on line 2.
         let stdin = format!("{}\n{}\n", o.token.trim(), if o.overwrite { "y" } else { "n" });
-        plain(&self.run(&args, RunOptions { stdin: Some(&stdin), timeout: DEFAULT_TIMEOUT }).await)
+        plain(&self.run(&args, RunOptions { stdin: Some(&stdin), timeout: DEFAULT_TIMEOUT }).await).and_then(declined)
     }
     pub async fn remove_account(&self, target: &str) -> CsResult<PlainOutput> {
         // The UI confirms first; cswap's own "[y/N]" prompt is answered on stdin.
@@ -358,6 +359,17 @@ pub fn plain(out: &RawOutcome) -> CsResult<PlainOutput> {
         _ => &msg,
     };
     Err(CswapError::new("CliError", msg.to_owned()))
+}
+
+/// cswap exits 0 after a "no" to its question, having changed nothing. That is an error to
+/// the caller, with the question as its message, so the window can put it to the person.
+fn declined(o: PlainOutput) -> CsResult<PlainOutput> {
+    // `Add a@b to slot 7? It lives in slot 1 now; ... [y/N] Cancelled`, on one line because
+    // the answer came from a pipe.
+    let Some(head) = o.stdout.trim_end().strip_suffix("Cancelled") else { return Ok(o) };
+    let q = head.trim_end().trim_end_matches("[y/N]").trim_end().lines().last().unwrap_or("").trim();
+    let q = if q.is_empty() { "cswap asked for a confirmation. Nothing was changed." } else { q };
+    Err(CswapError::new(NEEDS_CONFIRM, q))
 }
 
 pub fn parse_auto_once(out: &RawOutcome) -> CsResult<AutoOnceResult> {

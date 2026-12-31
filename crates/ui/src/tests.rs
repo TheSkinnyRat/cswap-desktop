@@ -131,7 +131,7 @@ fn renders_settings_and_log_in_light_and_dark() {
     let (f, rx) = fixture();
     let mut h = harness(&f, rx, 1240.0);
     settle(&mut h);
-    h.get_by_label("cswap 0.25.0");
+    h.get_by_label("cswap 1.9.0");
     nav(&mut h, "Settings");
     assert_eq!(app(&h).page, Page::Settings);
     h.get_by_label("cswap binary");
@@ -196,6 +196,12 @@ fn settings_edits_reach_the_service() {
     h.get_by_role_and_label(Role::CheckBox, "Close to tray").click();
     settle(&mut h);
     assert!(!f.cswap.settings().close_to_tray);
+
+    // cswap's own setting, written through its CLI
+    h.get_by_role_and_label(Role::CheckBox, "Keep open sessions going after a switch").click();
+    settle(&mut h);
+    let last = f.cswap.command_log().last().unwrap().args.clone();
+    assert_eq!(last, ["config", "set", "claude.disableAccountDialog", "true"]);
 
     // the vault opens through the Host, the links go out through it too
     h.get_by_role_and_label(Role::Button, "Open").click();
@@ -308,7 +314,7 @@ fn without_cswap_onboarding_shows_and_a_custom_path_recovers() {
     assert_eq!(app(&h).page, Page::Settings);
     f.cswap.set_binary(Some(CswapBinaryInfo {
         path: Some("/opt/fake/cswap".into()),
-        version: Some("0.25.0".into()),
+        version: Some("1.9.0".into()),
         source: cswap_core::BinarySource::Settings,
         ..Default::default()
     }));
@@ -322,7 +328,7 @@ fn without_cswap_onboarding_shows_and_a_custom_path_recovers() {
     h.get_by_role_and_label(Role::Button, "Save").click();
     settle(&mut h);
     assert_eq!(f.cswap.settings().cswap_path.as_deref(), Some("/opt/fake/cswap"));
-    h.get_by_label("cswap 0.25.0");
+    h.get_by_label("cswap 1.9.0");
     nav(&mut h, "Accounts");
     assert!(h.query_by_label("cswap is not installed yet").is_none());
 }
@@ -678,7 +684,7 @@ fn gallery(theme: egui::Theme, name: &str) {
                     ui,
                     Some("Card title"),
                     |ui| {
-                        widgets::chip(ui, "v0.25.0", Tone::Ok);
+                        widgets::chip(ui, "v1.9.0", Tone::Ok);
                     },
                     0.0,
                     |ui| {

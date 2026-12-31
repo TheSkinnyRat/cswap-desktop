@@ -23,7 +23,7 @@ const PLANS = {
 }
 
 const seed = () => ({
-  version: '0.25.0',
+  version: '1.9.0',
   activeAccountNumber: 1,
   accounts: {
     // loginExpiresIn (seconds from now, cswap >= 0.27's loginExpiresAt): account 1 inside
@@ -261,14 +261,25 @@ async function main() {
       const slot = opt('--slot')
       const alias = opt('--alias')
       let n = slot
-      if (slot && s.accounts[slot] && s.accounts[slot].email !== s.liveIdentity) {
-        process.stdout.write(`Overwrite slot ${slot}? [y/N] `)
+      // cswap >= 1.9: one question for everything the add removes, the account's old slot
+      // included.
+      const lives = Object.entries(s.accounts).find(([k, a]) => a.email === s.liveIdentity && k !== slot)?.[0]
+      const occupant = slot && s.accounts[slot]?.email !== s.liveIdentity ? s.accounts[slot]?.email : undefined
+      if (slot && (lives || occupant)) {
+        const notes = []
+        if (lives) notes.push(`It lives in slot ${lives} now; slot ${lives} will be emptied.`)
+        if (occupant) notes.push(`Slot ${slot} holds ${occupant}; it will be removed.`)
+        process.stdout.write(`Add ${s.liveIdentity} [personal] to slot ${slot}? ${notes.join(' ')} [y/N] `)
         const ans = readStdin().trim().split('\n')[0]?.trim().toLowerCase()
         if (ans !== 'y') {
           out('Cancelled')
           save(s)
           return
         }
+      }
+      if (slot && lives) {
+        delete s.accounts[lives]
+        s.sequence = s.sequence.filter((x) => x !== Number(lives))
       }
       const existing = Object.entries(s.accounts).find(([, a]) => a.email === s.liveIdentity)?.[0]
       if (!n) n = existing ?? String(Math.max(0, ...s.sequence) + 1)
@@ -279,6 +290,55 @@ async function main() {
       s.activeAccountNumber = Number(n)
       save(s)
       out(`Added Account ${n}: ${s.liveIdentity} [personal] (from live login)`)
+      return
+    }
+    // `cswap login` over pipes, as 1.9.0 behaves with Claude Code 2.1.358: a link, a prompt
+    // without a newline, then one code. The code's part before `#` is who signed in.
+    case 'login': {
+      const target = pos[1] ? resolve(s, pos[1]) : null
+      if (pos[1] && !target) fail('AccountNotFoundError', `No account found with identifier: ${pos[1]}`, json)
+      const wanted = target && s.accounts[target].email
+      // A person is in the loop: the vault is not locked while they are.
+      unlock()
+      out(`Open the link below in a browser window where you can sign in as ${wanted ?? 'the account to add'}, then paste the code it shows here.`)
+      out('Opening browser to sign in…')
+      out("If the browser didn't open, visit:\nhttps://claude.ai/oauth/authorize?code=true&state=fake")
+      process.stdout.write('Paste code here if prompted > ')
+      // Still beating = still running: what a test of cancel looks at.
+      const beat = setInterval(() => writeFileSync(`${STATE}.login`, String(Date.now())), 50)
+      const code = await new Promise((done) => {
+        let got = ''
+        process.stdin.on('data', (d) => {
+          got += d
+          if (got.includes('\n')) done(got.split('\n')[0].trim())
+        })
+        // EOF is not an answer: the real one goes on waiting for the browser.
+      })
+      clearInterval(beat)
+      process.stdin.destroy()
+      const email = code.split('#')[0]
+      if (!code.includes('#')) {
+        err("Couldn't log in: That code wasn't accepted. It may be incomplete, expired, already used, or from an earlier sign-in attempt. Sign in again to get a new code.")
+        err("Error: Claude Code's sign-in did not complete (exit 1). Nothing was changed.")
+        process.exit(1)
+      }
+      out('Login successful.')
+      if (wanted && email !== wanted) {
+        err(`Error: You signed in as ${email} [personal], but Account ${target} is ${wanted} [personal]. Nothing was changed.`)
+        process.exit(1)
+      }
+      lock()
+      const st = load()
+      const has = Object.entries(st.accounts).find(([, a]) => a.email === email)?.[0]
+      if (!target && email === st.liveIdentity) {
+        out(`${email} [personal] is Account ${has}, the account Claude Code is using. Its login was kept and the new sign-in was not saved.`)
+        return
+      }
+      const n = has ?? String(Math.max(0, ...st.sequence) + 1)
+      st.accounts[n] = { organizationName: '', organizationUuid: '', usage: { five_hour: 0, seven_day: 0 }, ...st.accounts[n], email, loginExpiresIn: 30 * 86400 }
+      if (!st.sequence.includes(Number(n))) st.sequence.push(Number(n))
+      save(st)
+      out(has ? `Updated credentials for Account ${n} (${email} [personal]).` : `Added Account ${n}: ${email} [personal]`)
       return
     }
     case 'add-token': {
@@ -433,6 +493,7 @@ async function main() {
         ['autoswitch.includeApiKeyAccounts', false],
         ['autoswitch.unhealthyTicks', 3],
         ['autoswitch.model', ''],
+        ['claude.disableAccountDialog', false],
         ['ui.theme', 'auto']
       ]
       const action = pos[1] || 'list'
@@ -456,7 +517,7 @@ async function main() {
         if (typeof spec[1] === 'number') {
           v = Number(v)
           if (Number.isNaN(v)) fail('ValidationError', `${key} must be a number`, json)
-          if (key === 'autoswitch.threshold' && (v < 50 || v > 99.9)) fail('ValidationError', `${key} must be between 50 and 99.9`, json)
+          if (key === 'autoswitch.threshold' && (v < 40 || v > 99.9)) fail('ValidationError', `${key} must be between 40 and 99.9`, json)
         } else if (typeof spec[1] === 'boolean') v = /^(1|true|yes|on)$/i.test(v)
         s.settings[key] = v
         save(s)
