@@ -386,6 +386,14 @@ fn signing_in_adds_an_account() {
     shot(&mut h, "accounts-dialog-sign-in-light");
     click(&mut h, "Open in browser");
     assert_eq!(*h.state().host.opened.lock().unwrap(), [MOCK_SIGN_IN_LINK]);
+    // back from the browser: Ctrl+V lands in the box without a click
+    h.event(egui::Event::Paste("pasted#code".into()));
+    h.run();
+    let code = |h: &Harness<'_, World>| {
+        h.get_by_role_and_label(Role::TextInput, "Sign-in code").accesskit_node().value().unwrap_or_default()
+    };
+    assert_eq!(code(&h), "pasted#code");
+    paste_code(&mut h, "");
     // the dialog's button, not the header's behind it
     let add = |h: &Harness<'_, World>| {
         let mut all: Vec<_> = h.query_all_by_role_and_label(Role::Button, "Add account").collect();

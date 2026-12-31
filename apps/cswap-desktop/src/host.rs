@@ -87,3 +87,23 @@ impl Host for DesktopHost {
         self.control.request_quit();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use egui_winit::clipboard::Clipboard;
+
+    /// The window's clipboard is the system's. Without eframe's `clipboard` feature it
+    /// compiles and works all the same, but only inside the app. Two instances tell them
+    /// apart: a private clipboard does not reach the other one. CI only, because it writes
+    /// to the clipboard of whoever runs it; Linux runners have no display to hold one.
+    #[test]
+    fn copied_text_leaves_the_app() {
+        if std::env::var_os("CI").is_none() || cfg!(target_os = "linux") {
+            return;
+        }
+        // SAFETY: no display handle is passed, so none has to stay valid.
+        let (mut a, mut b) = unsafe { (Clipboard::new(None), Clipboard::new(None)) };
+        a.set_text("claude-swap clipboard test".into());
+        assert_eq!(b.get().as_deref(), Some("claude-swap clipboard test"));
+    }
+}
