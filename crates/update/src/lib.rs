@@ -470,15 +470,37 @@ async fn get_ok(client: &reqwest::Client, url: &str) -> Result<reqwest::Response
     Ok(resp)
 }
 
-/// The release page in the default browser (deb, translocated bundle, ...).
+/// Opens a web page in the default browser, or a folder in the file manager.
+#[cfg(windows)]
 pub fn open_url(url: &str) {
-    let opener = if cfg!(windows) {
-        "explorer.exe"
-    } else if cfg!(target_os = "macos") {
-        "/usr/bin/open"
-    } else {
-        "xdg-open"
-    };
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    // Not `explorer.exe <url>`: it takes `=` and `,` as its own syntax, so a link with a
+    // query (the sign-in one) opened the Documents folder instead of the browser.
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, target) = (wide("open"), wide(url));
+    // SAFETY: both strings are NUL-terminated and outlive the call; the null arguments are
+    // the documented "no owner window, no parameters, current directory".
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    // Above 32 is success, per its documentation. The target stays out of the log: a
+    // sign-in link is nobody else's business.
+    if code <= 32 {
+        tracing::warn!(code, "Windows could not open a link or folder");
+    }
+}
+
+/// Opens a web page in the default browser, or a folder in the file manager.
+#[cfg(not(windows))]
+pub fn open_url(url: &str) {
+    let opener = if cfg!(target_os = "macos") { "/usr/bin/open" } else { "xdg-open" };
     let mut cmd = std::process::Command::new(opener);
     cmd.arg(url);
     let _ = swap::spawn_detached(cmd);
