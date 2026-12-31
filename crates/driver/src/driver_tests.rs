@@ -22,6 +22,21 @@ fn fake() -> PathBuf {
     PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
 }
 
+/// The fake's state file. The fake rewrites it on every call, reads included, and a refresh
+/// may be running behind the test: half a rewrite reads as empty or cut-off JSON, so read
+/// again until it is whole.
+fn read_state(dir: &std::path::Path) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let read = std::fs::read(dir.join("state.json")).map_err(|e| e.to_string());
+        match read.and_then(|b| serde_json::from_slice(&b).map_err(|e| e.to_string())) {
+            Ok(v) => return v,
+            Err(e) => assert!(Instant::now() < deadline, "state.json never became readable: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 struct T {
     dir: tempfile::TempDir,
     rt: Runtime,
@@ -38,7 +53,7 @@ impl T {
         T { dir, rt, cli }
     }
     fn state(&self) -> Value {
-        serde_json::from_slice(&std::fs::read(self.dir.path().join("state.json")).unwrap()).unwrap()
+        read_state(self.dir.path())
     }
     fn on<F: std::future::Future>(&self, f: F) -> F::Output {
         self.rt.block_on(f)
@@ -607,7 +622,7 @@ fn native_launch_session_uses_the_detected_binary() {
 
 impl N {
     fn state(&self) -> Value {
-        serde_json::from_slice(&std::fs::read(self.dir.path().join("state.json")).unwrap()).unwrap()
+        read_state(self.dir.path())
     }
     fn login_beat(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("state.json.login")).unwrap_or_default()
