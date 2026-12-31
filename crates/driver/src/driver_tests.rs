@@ -609,12 +609,31 @@ impl N {
     fn state(&self) -> Value {
         serde_json::from_slice(&std::fs::read(self.dir.path().join("state.json")).unwrap()).unwrap()
     }
-    /// Whether the fake's `login` still runs: it touches a file every 50 ms.
-    fn login_beats(&self) -> bool {
-        let read = || std::fs::read_to_string(self.dir.path().join("state.json.login")).unwrap_or_default();
-        let before = read();
-        std::thread::sleep(Duration::from_millis(600));
-        read() != before
+    fn login_beat(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("state.json.login")).unwrap_or_default()
+    }
+    /// Waits until the fake's `login` runs (it writes a file every 50 ms). On a busy machine
+    /// its first beat can take longer than any fixed pause.
+    fn wait_for_login_beat(&self) {
+        let before = self.login_beat();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while matches!(self.login_beat(), now if now.is_empty() || now == before) {
+            assert!(Instant::now() < deadline, "the fake login never ran");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// Waits until it has been silent for a second.
+    fn wait_for_login_end(&self, what: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let (mut last, mut since) = (self.login_beat(), Instant::now());
+        while since.elapsed() < Duration::from_secs(1) {
+            assert!(Instant::now() < deadline, "still running after {what}");
+            std::thread::sleep(Duration::from_millis(20));
+            let now = self.login_beat();
+            if now != last {
+                (last, since) = (now, Instant::now());
+            }
+        }
     }
 }
 
@@ -685,18 +704,14 @@ fn closing_or_quitting_leaves_no_sign_in_behind() {
     n.wait_for(loaded);
     let mut s = n.native.sign_in(None);
     take_link(&mut s);
-    assert!(n.login_beats(), "the fake login runs while it waits");
+    n.wait_for_login_beat();
     drop(s);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while n.login_beats() {
-        assert!(Instant::now() < deadline, "still running after the dialog closed");
-    }
+    n.wait_for_login_end("the dialog closed");
     let mut s = n.native.sign_in(None);
     take_link(&mut s);
+    n.wait_for_login_beat();
     n.native.shutdown();
-    while n.login_beats() {
-        assert!(Instant::now() < deadline + Duration::from_secs(10), "still running after the app quit");
-    }
+    n.wait_for_login_end("the app quit");
 }
 
 /// Once the code is out cswap may be writing the account: closing the dialog then must not
