@@ -80,6 +80,43 @@ impl<T> Fill<T> {
     }
 }
 
+/// What the window tells a running sign-in.
+#[derive(Clone, PartialEq, Eq)]
+pub enum SignInInput {
+    /// The code the sign-in page showed.
+    Code(String),
+    Cancel,
+}
+
+/// A `cswap login` in progress: it prints a link, waits for the code the page shows, then
+/// stores the account. Dropping it cancels a sign-in still waiting for its code; once the
+/// code is sent the implementation lets cswap finish, so a write is never cut short.
+pub struct SignIn {
+    pub link: Pending<String>,
+    pub done: Pending<CsResult<SignInResult>>,
+    input: Box<dyn Fn(SignInInput) + Send>,
+}
+
+impl SignIn {
+    pub fn new(
+        link: Pending<String>,
+        done: Pending<CsResult<SignInResult>>,
+        input: impl Fn(SignInInput) + Send + 'static,
+    ) -> Self {
+        SignIn { link, done, input: Box::new(input) }
+    }
+
+    pub fn send_code(&self, code: &str) {
+        (self.input)(SignInInput::Code(code.to_owned()));
+    }
+}
+
+impl Drop for SignIn {
+    fn drop(&mut self) {
+        (self.input)(SignInInput::Cancel);
+    }
+}
+
 /// Pushed state. The app sees every event (tray menu, notifications); the window sees
 /// them while it is open and re-reads current state through the getters when it opens.
 #[derive(Debug, Clone)]
@@ -143,6 +180,9 @@ pub trait Cswap: Send + Sync {
     fn rotate(&self, strategy: Option<RotateStrategy>) -> Pending<CsResult<SwitchPayload>>;
     fn add_account(&self, opts: AddAccountOptions) -> Pending<CsResult<PlainOutput>>;
     fn add_token(&self, opts: AddTokenOptions) -> Pending<CsResult<PlainOutput>>;
+    /// `cswap login [target]`: signs in to another account, or again to `target`, without
+    /// touching the live login. Not queued behind the mutations: it waits for a person.
+    fn sign_in(&self, target: Option<&str>) -> SignIn;
     fn remove_account(&self, target: &str) -> Pending<CsResult<PlainOutput>>;
     fn set_disabled(&self, target: &str, disabled: bool) -> Pending<CsResult<PlainOutput>>;
     fn set_alias(&self, target: &str, alias: Option<&str>) -> Pending<CsResult<PlainOutput>>;

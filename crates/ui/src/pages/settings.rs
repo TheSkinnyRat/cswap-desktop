@@ -6,8 +6,8 @@
 //! (version, updater). Cards in one grid row share a height, as CSS grid rows do.
 
 use cswap_core::{
-    AccountsLayout, AppSettings, BinarySource, CsResult, CswapBinaryInfo, DockIcon, Event, Pending, PlainOutput,
-    ThemeSetting, UnclaimedEntry, UpdaterState, UpdaterStatus,
+    AccountsLayout, AppSettings, BinarySource, ConfigPayload, CsResult, CswapBinaryInfo, DockIcon, Event, Pending,
+    PlainOutput, ThemeSetting, UnclaimedEntry, UpdaterState, UpdaterStatus,
 };
 use egui::{Align, CornerRadius, Frame, Layout, Margin, Stroke, Ui, text::LayoutJob, vec2};
 
@@ -17,6 +17,9 @@ use crate::widgets::{self, Button, Size, Tone, icon};
 
 const GITHUB: &str = "https://github.com/TheSkinnyRat/cswap-desktop";
 const UPSTREAM: &str = "https://github.com/realiti4/claude-swap";
+/// cswap >= 1.6. It lives in cswap's settings, not the app's: cswap writes the variable
+/// behind it into Claude Code's own settings.json.
+const NO_ACCOUNT_DIALOG: &str = "claude.disableAccountDialog";
 /// Tailwind `lg`: two columns from here (window width).
 const TWO_COLUMNS_FROM: f32 = 1024.0;
 
@@ -41,11 +44,17 @@ pub struct SettingsPage {
     vault: Option<String>,
     unclaimed: Option<Vec<UnclaimedEntry>>,
     unclaimed_for: Option<Option<String>>,
+    config_for: Option<Option<String>>,
     busy: Option<Busy>,
     show_locations: bool,
     p_detect: Option<Pending<CswapBinaryInfo>>,
     p_out: Option<(Busy, Pending<CsResult<PlainOutput>>)>,
     p_unclaimed: Option<Pending<CsResult<Vec<UnclaimedEntry>>>>,
+    /// [`NO_ACCOUNT_DIALOG`]; `None` while unread or unknown to this cswap, and then the
+    /// switch is not shown.
+    no_dialog: Option<bool>,
+    p_config: Option<Pending<CsResult<ConfigPayload>>>,
+    p_set: Option<Pending<CsResult<PlainOutput>>>,
     p_purge: Option<(String, Pending<CsResult<PlainOutput>>)>,
     p_update: Option<Pending<UpdaterState>>,
     /// After a manual check on a disabled updater: the version found, to offer its page.
@@ -86,6 +95,30 @@ impl SettingsPage {
             self.unclaimed_for = Some(path);
             self.vault = cx.services.cswap.vault_path();
             self.p_unclaimed = Some(cx.services.cswap.list_unclaimed());
+        }
+        // Keyed by version too: an upgrade may bring the setting.
+        let version = self.binary.as_ref().and_then(|b| b.version.clone());
+        if self.config_for.as_ref() != Some(&version) {
+            self.config_for = Some(version);
+            self.p_config = Some(cx.services.cswap.config());
+        }
+        if let Some(p) = &mut self.p_config
+            && let Some(r) = p.take()
+        {
+            let on = |c: ConfigPayload| c.settings.iter().find(|s| s.key == NO_ACCOUNT_DIALOG).map(|s| s.value == true);
+            self.no_dialog = r.ok().and_then(on);
+            self.p_config = None;
+        }
+        if let Some(p) = &mut self.p_set {
+            let r = p.take();
+            if r.is_some() || p.is_lost() {
+                if let Some(Err(e)) = r {
+                    cx.toasts.error(format!("cswap refused\n{}", e.message));
+                }
+                self.p_set = None;
+                // what cswap holds now, whether or not it took the change
+                self.p_config = Some(cx.services.cswap.config());
+            }
         }
         if let Some(p) = &mut self.p_unclaimed
             && let Some(r) = p.take()
@@ -325,6 +358,18 @@ impl SettingsPage {
                             }
                         }
                     });
+                    if let Some(on) = self.no_dialog {
+                        ui.add_space(4.0);
+                        let label = "Keep open sessions going after a switch";
+                        let hint = "Turns off Claude Code's \"This session belongs to another account\" dialog, which stops the session. Open sessions then carry on as the new account.";
+                        widgets::field(ui, label, Some(hint), true, |ui| {
+                            if widgets::switch(ui, label, on, self.p_set.is_none()).clicked() {
+                                let v = if on { "false" } else { "true" };
+                                self.no_dialog = Some(!on);
+                                self.p_set = Some(cx.services.cswap.set_config(NO_ACCOUNT_DIALOG, Some(v)));
+                            }
+                        });
+                    }
                     if let Some(b) = self.binary.as_ref().filter(|b| !b.candidates.is_empty()) {
                         let caret = if self.show_locations { icon::CHEVRON_DOWN } else { icon::CHEVRON_RIGHT };
                         let r = ui

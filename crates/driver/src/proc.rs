@@ -68,6 +68,23 @@ pub async fn kill_tree(pid: u32) {
     signal_group(pid, libc::SIGKILL);
 }
 
+/// [`kill_tree`] for shutdown: needs no runtime on the calling thread.
+pub fn kill_tree_blocking(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = std::process::Command::new("taskkill")
+            .args(["/pid", &pid.to_string(), "/t", "/f"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    signal_group(pid, libc::SIGKILL);
+}
+
 /// Signals the process group `pid` leads (every child here is spawned as a group leader).
 #[cfg(unix)]
 pub fn signal_group(pid: u32, sig: i32) {

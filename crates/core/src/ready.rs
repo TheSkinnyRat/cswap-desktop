@@ -65,6 +65,18 @@ fn base_windows(u: &Usage) -> Vec<(f64, Option<&str>)> {
     out
 }
 
+/// Why the stored login only comes back by signing in again, `None` while it still works.
+pub fn needs_login(a: &Account, now_ms: i64) -> Option<&'static str> {
+    if login_expiry(a, now_ms, 0, false).is_some_and(|l| l.chip.is_some_and(|(_, t)| t == ChipTone::Danger)) {
+        return Some("login expired");
+    }
+    match a.usage_status.as_str() {
+        "relogin_required" => Some("login refused"),
+        "no_credentials" => Some("no stored login"),
+        _ => None,
+    }
+}
+
 /// Readiness of one account, from what its bars show (`usage`, else the last good one).
 /// The live account is "Active now"; [`arrange`] only lists it while the hero is hidden.
 pub fn readiness(a: &Account, now_ms: i64) -> ReadyInfo {
@@ -81,14 +93,8 @@ pub fn readiness(a: &Account, now_ms: i64) -> ReadyInfo {
             None => info(Readiness::Active, "usage unknown"),
         };
     }
-    let expired = login_expiry(a, now_ms, 0).is_some_and(|l| l.chip.is_some_and(|(_, t)| t == ChipTone::Danger));
-    if expired {
-        return info(Readiness::Relogin, "login expired");
-    }
-    match a.usage_status.as_str() {
-        "relogin_required" => return info(Readiness::Relogin, "login refused"),
-        "no_credentials" => return info(Readiness::Relogin, "no stored login"),
-        _ => {}
+    if let Some(why) = needs_login(a, now_ms) {
+        return info(Readiness::Relogin, why);
     }
     if a.disabled == Some(true) {
         return info(Readiness::HeldOut, "disabled");

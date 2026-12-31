@@ -15,6 +15,6 @@ pub mod settings;
 pub mod types;
 pub mod view;
 
-pub use api::{Cswap, Event, EventSink, Host, Pending, Updates, Waker};
+pub use api::{Cswap, Event, EventSink, Host, Pending, SignIn, SignInInput, Updates, Waker};
 pub use settings::{AccountsLayout, AppSettings, DockIcon, DockPolicy, ThemeSetting};
 pub use types::*;

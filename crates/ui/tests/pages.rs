@@ -10,7 +10,7 @@
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
-use cswap_core::mock::{MockCswap, MockUpdates, auto_event};
+use cswap_core::mock::{MOCK_SIGN_IN_LINK, MockCswap, MockUpdates, auto_event};
 use cswap_core::view::PageShape;
 use cswap_core::{
     AccountsLayout, AccountsState, AppSettings, AutoStatus, Cswap, Event, EventSink, Host, Page, ThemeSetting,
@@ -32,6 +32,7 @@ const HEIGHT: f32 = 780.0;
 #[derive(Default)]
 struct FakeHost {
     directory: Mutex<Option<String>>,
+    opened: Mutex<Vec<String>>,
 }
 
 impl Host for FakeHost {
@@ -45,7 +46,9 @@ impl Host for FakeHost {
         Some(format!("/home/you/{name}"))
     }
     fn open_path(&self, _: &str) {}
-    fn open_external(&self, _: &str) {}
+    fn open_external(&self, url: &str) {
+        self.opened.lock().unwrap().push(url.into());
+    }
     fn app_version(&self) -> String {
         "1.0.0".into()
     }
@@ -311,7 +314,7 @@ fn login_expiry_chips() {
         assert!(h.query_by_label_contains("login 19d").is_none(), "20 days off: no chip");
         h.get_by_label("login 3d 5h").hover();
         h.run_steps(8);
-        assert!(h.query_by_label_contains("Before then: run /login").is_some(), "tooltip at {width}px");
+        assert!(h.query_by_label_contains("Before then: sign in again").is_some(), "tooltip at {width}px");
     }
 }
 
@@ -360,6 +363,122 @@ fn view_toggles_are_settings() {
     h.get_by_role_and_label(Role::Button, "Hide the pace marker").click();
     h.run();
     assert!(!h.state().mock.settings().show_pace);
+}
+
+fn click(h: &mut Harness<'_, World>, button: &str) {
+    h.get_by_role_and_label(Role::Button, button).click();
+    h.run();
+}
+
+fn paste_code(h: &mut Harness<'_, World>, code: &str) {
+    h.get_by_role_and_label(Role::TextInput, "Sign-in code").set_text_value_accesskit(code);
+    h.run();
+}
+
+// TESTED RULES: a sign-in opens the link through the host, needs a code, and a refused code
+// offers a new link instead of a second try with the dead one.
+#[test]
+fn signing_in_adds_an_account() {
+    let mut h = harness(Which::Accounts, 1400.0, false);
+    click(&mut h, "Add account");
+    h.get_by_label("Sign in to another account").click();
+    h.run();
+    shot(&mut h, "accounts-dialog-sign-in-light");
+    click(&mut h, "Open in browser");
+    assert_eq!(*h.state().host.opened.lock().unwrap(), [MOCK_SIGN_IN_LINK]);
+    // the dialog's button, not the header's behind it
+    let add = |h: &Harness<'_, World>| {
+        let mut all: Vec<_> = h.query_all_by_role_and_label(Role::Button, "Add account").collect();
+        all.sort_by(|a, b| a.rect().top().total_cmp(&b.rect().top()));
+        (all.last().unwrap().accesskit_node().is_disabled(), all.last().unwrap().rect().center())
+    };
+    assert!(add(&h).0, "no code yet");
+    paste_code(&mut h, "half-a-code");
+    assert!(!add(&h).0);
+    let at = add(&h).1;
+    click_at(&mut h, at);
+    assert!(h.query_by_label_contains("That code wasn't accepted.").is_some());
+    shot(&mut h, "accounts-dialog-sign-in-refused-light");
+    click(&mut h, "Get a new link");
+    paste_code(&mut h, "code#state");
+    let at = add(&h).1;
+    click_at(&mut h, at);
+    assert!(h.state().toast_texts().iter().any(|t| t == "Added Account 7: new@example.com [personal]"));
+    assert!(h.query_by_label("Paste the code the page shows.").is_none(), "dialog closed");
+    assert!(h.state().accounts_page.last_order.contains(&7));
+    let logins = h.state().mock.command_log().iter().filter(|e| e.args == ["login"]).count();
+    assert_eq!(logins, 2, "each link is its own cswap login");
+}
+
+fn click_at(h: &mut Harness<'_, World>, pos: egui::Pos2) {
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerMoved(pos));
+        h.event(egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+        h.step();
+    }
+    h.run();
+}
+
+// TESTED RULE: coming back from the browser with a click beside the dialog keeps the
+// sign-in; every other dialog closes on that click.
+#[test]
+fn a_click_beside_the_dialog_does_not_throw_away_a_sign_in() {
+    let beside = egui::pos2(40.0, 700.0);
+    let mut h = harness(Which::Accounts, 1400.0, false);
+    click(&mut h, "Sign in to account 5");
+    assert!(h.query_by_label("Open the sign-in link as old@example.com.").is_some());
+    shot(&mut h, "accounts-dialog-sign-in-again-light");
+    click_at(&mut h, beside);
+    assert!(h.query_by_label("Paste the code the page shows.").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    assert!(h.query_by_label("Paste the code the page shows.").is_none());
+
+    click(&mut h, "Add account");
+    h.get_by_label("From current Claude login").click();
+    h.run();
+    assert!(h.query_by_role_and_label(Role::TextInput, "Alias").is_some());
+    click_at(&mut h, beside);
+    assert!(h.query_by_role_and_label(Role::TextInput, "Alias").is_none());
+}
+
+// TESTED RULES: an account whose login is gone offers Sign in where Switch was, the live
+// account offers it in the hero once its login is about to end, an API key never does; and
+// none of it exists on a cswap too old to do it.
+#[test]
+fn sign_in_is_offered_where_a_login_needs_it() {
+    let mut h = harness(Which::Accounts, 1400.0, false);
+    assert!(h.query_by_label("Switch to account 5").is_none());
+    click(&mut h, "Actions for account 4");
+    assert!(h.query_by_label_contains("Sign in again").is_some_and(|n| n.rect().top() < 300.0), "only the hero's");
+    assert!(h.query_by_label_contains("Re-add from the current login").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run();
+    click(&mut h, "Sign in again");
+    assert!(h.query_by_label("Open the sign-in link as you@example.com.").is_some());
+    paste_code(&mut h, "code#state");
+    click(&mut h, "Sign in");
+    assert!(h.query_by_role_and_label(Role::Button, "Sign in again").is_none(), "good for a month now");
+
+    let world = World::new(Which::Accounts, false);
+    let old = cswap_core::CswapBinaryInfo { version: Some("1.5.0".into()), ..world.mock.binary().unwrap() };
+    world.mock.set_binary(Some(old));
+    let mut h = harness_with(world, 1400.0);
+    assert!(h.query_by_label("Switch to account 5").is_some());
+    assert!(h.query_by_role_and_label(Role::Button, "Sign in again").is_none());
+    click(&mut h, "Add account");
+    assert!(h.query_by_label("Sign in to another account").is_none());
+    h.get_by_label("From setup-token or API key").click();
+    h.run();
+    assert!(
+        h.query_by_role_and_label(Role::Button, "Register token").is_some(),
+        "the shorter menu still opens the right dialog"
+    );
 }
 
 // e2e "remove needs the slot or email typed, then confirms".

@@ -64,7 +64,7 @@ pub fn find_on_path(path_var: Option<&OsString>, name: &str) -> Option<PathBuf> 
 }
 
 /// macOS Finder-launched apps miss the shell PATH entirely; ask the login shell once.
-async fn login_shell_path() -> Option<OsString> {
+pub async fn login_shell_path() -> Option<OsString> {
     if !cfg!(target_os = "macos") {
         return None;
     }

@@ -19,6 +19,7 @@ mod plans;
 mod proc;
 mod resolve;
 mod session;
+mod signin;
 mod store;
 mod time;
 mod vault;
@@ -101,6 +102,7 @@ struct Inner {
     opts: Options,
     cli: Arc<Cli>,
     auto: Arc<AutoRunner>,
+    sign_ins: Arc<signin::Waiting>,
     settings: Mutex<SettingsStore>,
     plans: Mutex<PlanStore>,
     accounts: Mutex<AccountsState>,
@@ -157,6 +159,7 @@ impl Native {
             Inner {
                 cli: Cli::new(&rt, Some(sink.clone()), opts.extra_env.clone()),
                 auto: AutoRunner::new(rt.clone(), Some(sink.clone()), Some(on_event)),
+                sign_ins: Arc::default(),
                 settings: Mutex::new(SettingsStore::open(&config.data_dir)),
                 plans: Mutex::new(PlanStore::open(&config.data_dir, opts.claude_config_dir.clone())),
                 accounts: Mutex::new(AccountsState::default()),
@@ -176,7 +179,7 @@ impl Native {
         Arc::new(Native { inner, own_rt: Mutex::new(own_rt) })
     }
 
-    /// Stops the auto-switch child and the timers. Called once before the app exits.
+    /// Stops the auto-switch child, any sign-in still waiting for its code, and the timers. Called once before the app exits.
     pub fn shutdown(&self) {
         let i = &self.inner;
         i.stopped.store(true, Ordering::SeqCst);
@@ -184,6 +187,7 @@ impl Native {
             t.abort();
         }
         lock(&i.vault_watch).take();
+        i.sign_ins.kill_all_blocking();
         i.auto.stop_blocking(Duration::from_secs(3));
     }
 }
@@ -479,6 +483,23 @@ impl Cswap for Native {
     }
     fn add_token(&self, opts: AddTokenOptions) -> Pending<CsResult<PlainOutput>> {
         cli_call!(self, true, |cli| cli.add_token(&opts))
+    }
+    fn sign_in(&self, target: Option<&str>) -> SignIn {
+        let i = self.inner.clone();
+        let (link_fill, link) = Pending::channel(i.waker());
+        let (fill, done) = Pending::channel(i.waker());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let target = target.map(str::to_owned);
+        i.rt.clone().spawn(async move {
+            let r = signin::run(i.cli.clone(), i.sign_ins.clone(), target, link_fill, rx).await;
+            if !matches!(&r, Err(e) if e.kind == "Cancelled") {
+                i.refresh(None);
+            }
+            fill.fill(r);
+        });
+        SignIn::new(link, done, move |input| {
+            let _ = tx.send(input);
+        })
     }
     fn remove_account(&self, target: &str) -> Pending<CsResult<PlainOutput>> {
         let t = target.to_owned();

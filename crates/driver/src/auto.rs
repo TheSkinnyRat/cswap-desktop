@@ -302,16 +302,7 @@ impl AutoRunner {
             #[cfg(unix)]
             proc::signal_group(pid, libc::SIGTERM);
             #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                let _ = std::process::Command::new("taskkill")
-                    .args(["/pid", &pid.to_string(), "/t", "/f"])
-                    .creation_flags(proc::CREATE_NO_WINDOW)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status();
-            }
+            proc::kill_tree_blocking(pid);
         }
         let deadline = std::time::Instant::now() + limit;
         while std::time::Instant::now() < deadline {

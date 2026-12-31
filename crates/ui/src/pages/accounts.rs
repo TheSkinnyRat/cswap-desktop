@@ -24,8 +24,8 @@ use cswap_core::ready::{self, Readiness, ReadyInfo};
 use cswap_core::view::{self, ChipTone, PageShape};
 use cswap_core::{
     Account, AccountsLayout, AccountsState, AddAccountOptions, AddTokenOptions, AppSettings, ConfigPayload, CsResult,
-    Event, ExportOptions, ImportOptions, LaunchedSession, Mapping, Pending, PlainOutput, PlanInfo, RotateStrategy,
-    SwitchPayload, Transfer, UsageWindow,
+    Event, ExportOptions, ImportOptions, LaunchedSession, Mapping, NEEDS_CONFIRM, Pending, PlainOutput, PlanInfo,
+    RotateStrategy, SIGN_IN_SINCE, SignIn, SwitchPayload, Transfer, UsageWindow,
 };
 
 use crate::cx::Cx;
@@ -64,10 +64,13 @@ struct Op {
 }
 
 enum Dlg {
+    SignIn(SignInDlg),
     Add {
         slot: String,
         alias: String,
         overwrite: bool,
+        /// cswap's own question, when it asked one this dialog had not (`NEEDS_CONFIRM`).
+        ask: Option<String>,
         run: Option<Pending<CsResult<PlainOutput>>>,
     },
     Token {
@@ -115,8 +118,30 @@ enum Dlg {
     },
 }
 
+/// One sign-in after another until the account is stored: a refused code ends the process
+/// behind it, and "Get a new link" starts the next one.
+struct SignInDlg {
+    /// The account signed in to again; `None` adds one.
+    a: Option<Account>,
+    run: SignIn,
+    link: Option<String>,
+    code: String,
+    copied: bool,
+    sent: bool,
+    /// Why the last try stored nothing.
+    failed: Option<String>,
+}
+
+impl SignInDlg {
+    fn start(cx: &Cx, a: Option<Account>) -> Self {
+        let run = cx.services.cswap.sign_in(a.as_ref().map(|a| a.number.to_string()).as_deref());
+        SignInDlg { a, run, link: None, code: String::new(), copied: false, sent: false, failed: None }
+    }
+}
+
 enum RowAct {
     Switch,
+    SignIn,
     Menu(usize),
     Toggle,
 }
@@ -138,6 +163,8 @@ pub struct AccountsPage {
     models: Vec<String>,
     config: Option<Pending<CsResult<ConfigPayload>>>,
     config_at: Option<f64>,
+    /// The installed cswap can sign in from here ([`SIGN_IN_SINCE`]).
+    sign_in: bool,
     /// What the last frame laid out, for tests: content width, its shape, the list's
     /// order (slots) and the Best next pick.
     pub last_content_width: f32,
@@ -170,6 +197,7 @@ impl AccountsPage {
             models: Vec::new(),
             config: None,
             config_at: None,
+            sign_in: false,
             last_content_width: 0.0,
             last_shape: PageShape::Wide,
             last_order: Vec::new(),
@@ -268,6 +296,7 @@ impl AccountsPage {
         let t = cx.tokens.clone();
         let settings = cx.settings.clone();
         let state = cx.accounts.clone();
+        self.sign_in = cx.services.cswap.binary().is_some_and(|b| b.at_least(SIGN_IN_SINCE));
         let list: Vec<Account> = state.payload.as_ref().map(|p| p.accounts.clone()).unwrap_or_default();
         if self.now_ms.is_none() {
             // 0.1.23's store ticked `now` every 15 s for the countdowns.
@@ -337,14 +366,15 @@ impl AccountsPage {
                     ],
                 );
                 let add_r = add.show(ui);
-                picked.1 = widgets::menu_list(
-                    &add_r,
-                    240.0,
-                    &[
-                        with(item("From current Claude login"), icon::USER_PLUS),
-                        with(item("From setup-token or API key"), icon::KEY_ROUND),
-                    ],
-                );
+                let mut ways = vec![
+                    with(item("From current Claude login"), icon::USER_PLUS),
+                    with(item("From setup-token or API key"), icon::KEY_ROUND),
+                ];
+                if self.sign_in {
+                    ways.insert(0, with(item("Sign in to another account"), icon::EXTERNAL_LINK));
+                }
+                // counted from the end, so the first two keep their numbers without a sign-in
+                picked.1 = widgets::menu_list(&add_r, 240.0, &ways).map(|i| i + 3 - ways.len());
                 let rot = rotate.show(ui);
                 picked.0 = widgets::menu_list(
                     &rot,
@@ -409,8 +439,9 @@ impl AccountsPage {
             _ => {}
         }
         match picked.1 {
-            Some(0) => self.open_add(),
-            Some(1) => self.open_token(),
+            Some(0) => self.dlg = Some(Dlg::SignIn(SignInDlg::start(cx, None))),
+            Some(1) => self.open_add(),
+            Some(2) => self.open_token(),
             _ => {}
         }
         match picked.2 {
@@ -422,7 +453,7 @@ impl AccountsPage {
     }
 
     fn open_add(&mut self) {
-        self.dlg = Some(Dlg::Add { slot: String::new(), alias: String::new(), overwrite: false, run: None });
+        self.dlg = Some(Dlg::Add { slot: String::new(), alias: String::new(), overwrite: false, ask: None, run: None });
     }
 
     fn open_token(&mut self) {
@@ -494,10 +525,13 @@ impl AccountsPage {
         let best = hero.and_then(|_| ready::best_next(list, &self.models));
         self.last_best = best;
         let mut acts: Vec<(Account, RowAct)> = Vec::new();
-        let p = Paint { t, s, now, off, mask: s.mask_emails };
+        let p = Paint { t, s, now, off, mask: s.mask_emails, sign_in: self.sign_in, hero_sign_in: Default::default() };
         ui.spacing_mut().item_spacing.y = 0.0;
         if let Some(a) = hero {
             hero_card(ui, &p, a, state.plans.get(&a.email), shape);
+            if p.hero_sign_in.get() {
+                acts.push((a.clone(), RowAct::SignIn));
+            }
             ui.add_space(12.0);
             if let Some(b) = best.and_then(|n| list.iter().find(|a| a.number == n)) {
                 if self.best_strip(ui, &p, b, state.plans.get(&b.email)) {
@@ -607,6 +641,7 @@ impl AccountsPage {
         let n = a.number;
         match act {
             RowAct::Switch => self.switch_to(cx, n),
+            RowAct::SignIn => self.dlg = Some(Dlg::SignIn(SignInDlg::start(cx, Some(a)))),
             RowAct::Toggle => {
                 if !self.expanded.remove(&n) {
                     self.expanded.insert(n);
@@ -629,6 +664,9 @@ impl AccountsPage {
                 self.dlg = Some(Dlg::Run { a, dir: String::new(), mappings: Vec::new(), load, run: None });
             }
             RowAct::Menu(5) => self.dlg = Some(Dlg::Export { a: Some(a), full: false, run: None }),
+            RowAct::Menu(6) if can_sign_in(self.sign_in, &a) => {
+                self.dlg = Some(Dlg::SignIn(SignInDlg::start(cx, Some(a))));
+            }
             RowAct::Menu(6) => self.open_add(),
             RowAct::Menu(8) => self.dlg = Some(Dlg::Remove { a, typed: String::new(), run: None }),
             RowAct::Menu(_) => {}
@@ -643,6 +681,7 @@ impl AccountsPage {
         let m = Button::new("").small().variant(Variant::Ghost).icon(icon::ELLIPSIS).label(&menu_label).show(ui);
         let run_hint = format!("cswap run {n}");
         let slot_hint = format!("slot {n}");
+        let login_hint = format!("cswap login {n}");
         let items = [
             with(item(if a.alias.is_some() { "Change alias" } else { "Set alias" }), icon::TAG),
             with(item("Move to slot"), icon::MOVE_VERTICAL),
@@ -653,7 +692,11 @@ impl AccountsPage {
             None,
             with(item_hint("Open terminal as this account", &run_hint), icon::SQUARE_TERMINAL),
             with(item("Export this account"), icon::DOWNLOAD),
-            with(item_hint("Re-add from the current login", &slot_hint), icon::PENCIL),
+            if can_sign_in(self.sign_in, a) {
+                with(item_hint("Sign in again", &login_hint), icon::EXTERNAL_LINK)
+            } else {
+                with(item_hint("Re-add from the current login", &slot_hint), icon::PENCIL)
+            },
             None,
             Some(widgets::MenuItem {
                 label: "Remove account",
@@ -666,11 +709,18 @@ impl AccountsPage {
     }
 
     /// Switch, dimmed (still clickable: cswap has the last word) unless the account is
-    /// ready. The live account keeps the button's space empty, so columns do not move.
+    /// ready. An account whose login is gone gets Sign in instead: switching to it would
+    /// only sign Claude Code out. The live account keeps the button's space empty, so columns do not move.
     fn switch_button(&self, ui: &mut Ui, a: &Account, kind: Readiness) -> Option<RowAct> {
         let n = a.number;
+        if kind == Readiness::Relogin && can_sign_in(self.sign_in, a) {
+            let label = format!("Sign in to account {n}");
+            let b = Button::new("Sign in").small().primary().min_width(Self::action_width(ui)).label(&label);
+            return b.show(ui).clicked().then_some(RowAct::SignIn);
+        }
         let label = format!("Switch to account {n}");
-        let b = Button::new("Switch").small().loading(self.busy(&format!("switch-{n}"))).label(&label);
+        let b = Button::new("Switch").small().min_width(Self::action_width(ui));
+        let b = b.loading(self.busy(&format!("switch-{n}"))).label(&label);
         if a.active {
             let w = b.width(ui);
             ui.add_space(w);
@@ -686,9 +736,14 @@ impl AccountsPage {
         r.inner.clicked().then_some(RowAct::Switch)
     }
 
+    /// Switch and Sign in share one width, so the bars beside them stay in line.
+    fn action_width(ui: &Ui) -> f32 {
+        Button::new("Switch").small().width(ui).max(Button::new("Sign in").small().width(ui))
+    }
+
     /// Width of a row's actions: [`Self::switch_button`] + 4 + the ⋯ button.
     fn actions_width(ui: &Ui) -> f32 {
-        Button::new("Switch").small().width(ui) + 4.0 + 28.0
+        Self::action_width(ui) + 4.0 + 28.0
     }
 
     // ---- rows ------------------------------------------------------------------------
@@ -1035,7 +1090,10 @@ impl AccountsPage {
         let Some(mut d) = self.dlg.take() else { return };
         let taken: Vec<u32> = list.iter().map(|a| a.number).collect();
         let keep = match &mut d {
-            Dlg::Add { slot, alias, overwrite, run } => add_dialog(ctx, cx, t, &taken, slot, alias, overwrite, run),
+            Dlg::SignIn(d) => sign_in_dialog(ctx, cx, t, d),
+            Dlg::Add { slot, alias, overwrite, ask, run } => {
+                add_dialog(ctx, cx, t, &taken, slot, alias, overwrite, ask, run)
+            }
             Dlg::Token { token, email, slot, show, overwrite, run } => {
                 token_dialog(ctx, cx, t, &taken, token, email, slot, show, overwrite, run)
             }
@@ -1092,6 +1150,16 @@ struct Paint<'a> {
     now: i64,
     off: i64,
     mask: bool,
+    /// [`AccountsPage::sign_in`].
+    sign_in: bool,
+    /// Set by the hero's "Sign in again", which sits too deep in it to return a click.
+    hero_sign_in: std::cell::Cell<bool>,
+}
+
+/// Whether `cswap login` can renew this account: an API key has no sign-in, and a slot
+/// added from a token records no address to sign in as.
+fn can_sign_in(supported: bool, a: &Account) -> bool {
+    supported && a.usage_status != "api_key" && !a.email.ends_with("@token.local")
 }
 
 /// Height a block had last frame (0 before the first), so a row can centre or bottom-align
@@ -1136,7 +1204,7 @@ fn chips_of(a: &Account, plan: Option<&PlanInfo>, p: &Paint, readiness_shown: bo
             chips.push(ChipSpec { label: word.into(), tone, tip: Some(tip.into()) });
         }
     }
-    if let Some(l) = view::login_expiry(a, p.now, p.off)
+    if let Some(l) = view::login_expiry(a, p.now, p.off, can_sign_in(p.sign_in, a))
         && let Some((text, tone)) = l.chip
         && !(readiness_shown && tone == ChipTone::Danger)
     {
@@ -1162,7 +1230,7 @@ fn name_line_width(ui: &Ui, a: &Account, chips: &[ChipSpec]) -> f32 {
 
 /// The name's hover text: the full address and the login's expiry.
 fn name_tooltip(ui: &mut Ui, p: &Paint, a: &Account, rect: Rect) {
-    let login = view::login_expiry(a, p.now, p.off);
+    let login = view::login_expiry(a, p.now, p.off, can_sign_in(p.sign_in, a));
     let tip = match (p.mask, &login) {
         (false, Some(l)) => Some(format!("{}\n{}", a.email, l.tooltip)),
         (false, None) => Some(a.email.clone()),
@@ -1602,6 +1670,17 @@ fn hero_who(ui: &mut Ui, p: &Paint, a: &Account, plan: Option<&PlanInfo>, w: f32
         ui.painter().galley(pos2(top.x + 13.0, y), g, t.text_2);
         y += gh;
     }
+    // The live account has no ⋯ menu; its login is renewed here once that matters.
+    let ending = view::login_expiry(a, p.now, p.off, true).is_some_and(|l| l.chip.is_some());
+    if can_sign_in(p.sign_in, a) && (ending || ready::needs_login(a, p.now).is_some()) {
+        y += 12.0;
+        let r = Rect::from_min_size(pos2(top.x, y), vec2(w, 28.0));
+        let clicked = widgets::place(ui, UiBuilder::new().max_rect(r), |ui| {
+            Button::new("Sign in again").small().show(ui).clicked()
+        });
+        p.hero_sign_in.set(clicked.inner);
+        y += 28.0;
+    }
     let h = y - top.y;
     ui.allocate_space(vec2(w, h));
     h
@@ -1751,6 +1830,120 @@ fn two_fields(ui: &mut Ui, left: impl FnOnce(&mut Ui), right: impl FnOnce(&mut U
     });
 }
 
+/// Sign in through Claude Code's own page: open the link, paste the code it shows. The live
+/// login is not involved. Returns whether the dialog stays open; dropping it cancels.
+fn sign_in_dialog(ctx: &egui::Context, cx: &mut Cx, t: &Tokens, d: &mut SignInDlg) -> bool {
+    if let Some(l) = d.run.link.take() {
+        d.link = Some(l);
+    }
+    match d.run.done.take() {
+        Some(Ok(r)) if r.stored => {
+            notify(cx, ToastKind::Success, &r.message, None);
+            return false;
+        }
+        Some(Ok(r)) => d.failed = Some(r.message),
+        Some(Err(e)) => d.failed = Some(e.message),
+        None if d.failed.is_none() && d.run.done.is_lost() => {
+            d.failed = Some("The sign-in stopped unexpectedly.".into());
+        }
+        None => {}
+    }
+    let mask = cx.settings.mask_emails;
+    let title = if d.a.is_some() { "Sign in again" } else { "Sign in to another account" };
+    let (mut enter, mut submit, mut again, mut cancel) = (false, false, false, false);
+    let ready = d.link.is_some() && !d.code.trim().is_empty() && !d.sent;
+    let out = widgets::dialog(
+        ctx,
+        "sign-in",
+        title,
+        440.0,
+        |ui| {
+            if let Some(why) = &d.failed {
+                widgets::notice(ui, why, ChipTone::Danger);
+                widgets::para(
+                    ui,
+                    "Each link works for one try. Get a new one to start again.",
+                    style::body(12.5),
+                    t.text_2,
+                );
+                return;
+            }
+            let who = match &d.a {
+                Some(a) => format!("Open the sign-in link as {}.", mask_email(&a.email, mask)),
+                None => "Open the sign-in link as the account you want to add.".into(),
+            };
+            steps(ui, t, 1, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                widgets::para(ui, who, style::body(12.5), t.text_2);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let have = d.link.is_some() && !d.sent;
+                    let copy = Button::new("Copy link").small().icon(icon::COPY);
+                    // same width either way, so the button beside it stays put
+                    let w = copy.width(ui);
+                    let copy = if d.copied {
+                        Button::new("Copied").small().icon(icon::CHECK).label("Copy link").min_width(w)
+                    } else {
+                        copy
+                    };
+                    let copied = copy.enabled(have).show(ui).clicked();
+                    let open = Button::new("Open in browser").small().icon(icon::EXTERNAL_LINK).enabled(have);
+                    let opened = open.show(ui).clicked();
+                    if let Some(l) = &d.link {
+                        if copied {
+                            ui.ctx().copy_text(l.clone());
+                            d.copied = true;
+                        }
+                        if opened {
+                            cx.services.host.open_external(l);
+                        }
+                    }
+                });
+                let note = if d.a.is_some() {
+                    "Signing in as any other account changes nothing. If your browser is signed in to another one, copy the link into a private window."
+                } else {
+                    "If your browser is already signed in to claude.ai, it uses that account without asking. Copy the link into a private window to pick another one."
+                };
+                widgets::para(ui, note, style::body(12.0), t.text_3);
+            });
+            steps(ui, t, 2, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.0;
+                widgets::para(ui, "Paste the code the page shows.", style::body(12.5), t.text_2);
+                ui.add_enabled_ui(!d.sent, |ui| {
+                    let w = ui.available_width();
+                    let r = widgets::input_opts(ui, "Sign-in code", &mut d.code, "", true, w, false);
+                    enter = ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                });
+            });
+            if d.a.is_none() {
+                widgets::para(ui, "The account you are using now stays signed in.", style::body(12.0), t.text_3);
+            }
+        },
+        |ui| {
+            if d.failed.is_some() {
+                again = Button::new("Get a new link").variant(Variant::Primary).show(ui).clicked();
+            } else {
+                let go = if d.a.is_some() { "Sign in" } else { "Add account" };
+                let b = Button::new(go).variant(Variant::Primary).loading(d.sent).enabled(ready);
+                submit = b.show(ui).clicked();
+            }
+            // Past the code there is nothing to cancel: cswap finishes on its own.
+            let leave = if d.sent && d.failed.is_none() { "Close" } else { "Cancel" };
+            cancel = Button::new(leave).variant(Variant::Ghost).show(ui).clicked();
+        },
+    );
+    if submit || enter {
+        d.run.send_code(&d.code);
+        d.sent = true;
+    }
+    if again {
+        *d = SignInDlg::start(cx, d.a.take());
+    }
+    // Coming back from the browser, the first click often lands beside the dialog. It must
+    // not throw away a sign-in that is half done.
+    !(cancel || out.close && !out.backdrop)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn add_dialog(
     ctx: &egui::Context,
@@ -1760,8 +1953,17 @@ fn add_dialog(
     slot: &mut String,
     alias: &mut String,
     overwrite: &mut bool,
+    ask: &mut Option<String>,
     run: &mut Option<Pending<CsResult<PlainOutput>>>,
 ) -> bool {
+    // A question of cswap's own is asked here, not reported as a failure.
+    if let Some(Err(e)) = run.as_mut().and_then(|p| p.peek())
+        && e.kind == NEEDS_CONFIRM
+    {
+        *ask = Some(e.message.clone());
+        *overwrite = false;
+        *run = None;
+    }
     if settle(cx, run, view::out_text) == Some(true) {
         return false;
     }
@@ -1770,7 +1972,7 @@ fn add_dialog(
     let mut submit = false;
     let mut cancel = false;
     let busy = run.is_some();
-    let can_submit = !slot_taken || *overwrite;
+    let can_submit = (!slot_taken && ask.is_none()) || *overwrite;
     let out = widgets::dialog(
         ctx,
         "add",
@@ -1817,6 +2019,8 @@ fn add_dialog(
                         let w = ui.available_width();
                         if widgets::input_opts(ui, "", slot, "auto", false, w, false).changed() {
                             *slot = view::digits_only(slot);
+                            // the question was about another slot
+                            *overwrite &= ask.take().is_none();
                         }
                     });
                 },
@@ -1827,7 +2031,14 @@ fn add_dialog(
                     });
                 },
             );
-            if let Some(n) = slot_num.filter(|_| slot_taken) {
+            if let Some(q) = ask {
+                widgets::notice(ui, q, ChipTone::Warn);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    widgets::toggle(ui, overwrite, "Yes, do that", true);
+                    widgets::line(ui, "Yes, do that", style::body(12.5), t.text_2);
+                });
+            } else if let Some(n) = slot_num.filter(|_| slot_taken) {
                 slot_warning(ui, t, &format!("Slot {n} is taken. Overwrite it with the current login?"), overwrite);
             }
         },

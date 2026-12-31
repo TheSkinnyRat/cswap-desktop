@@ -70,7 +70,7 @@ fn lists_accounts_from_json_and_records_the_call() {
         ]
     );
     assert!(r.accounts[1].plan.as_ref().unwrap().fetched_at.is_some());
-    let soon = |i: usize| view::login_expiry(&r.accounts[i], format::now_ms(), 0).and_then(|l| l.chip);
+    let soon = |i: usize| view::login_expiry(&r.accounts[i], format::now_ms(), 0, false).and_then(|l| l.chip);
     assert!(soon(0).is_some_and(|(t, _)| t.starts_with("login 3d")), "{:?}", soon(0));
     assert_eq!(soon(1), None, "20 days off: tooltip only");
     assert_eq!(soon(4).map(|(t, _)| t).as_deref(), Some("login expired"));
@@ -147,8 +147,8 @@ fn add_token_passes_the_token_over_stdin_not_argv() {
 fn add_token_onto_a_taken_slot_without_overwrite_is_cancelled_by_the_stdin_answer() {
     let t = T::new();
     let mut o = AddTokenOptions { token: "sk-ant-api03-KEY".into(), slot: Some(2), ..Default::default() };
-    let r = t.on(t.cli.add_token(&o)).unwrap();
-    assert!(r.stdout.contains("Cancelled"));
+    let e = t.on(t.cli.add_token(&o)).unwrap_err();
+    assert_eq!((e.kind.as_str(), e.message.as_str()), (NEEDS_CONFIRM, "Overwrite slot 2?"));
     assert_eq!(t.state()["accounts"]["2"]["email"], "work@company.com");
     o.overwrite = true;
     t.on(t.cli.add_token(&o)).unwrap();
@@ -159,13 +159,30 @@ fn add_token_onto_a_taken_slot_without_overwrite_is_cancelled_by_the_stdin_answe
 fn add_onto_a_taken_slot_answers_the_overwrite_prompt() {
     let t = T::new();
     let mut o = AddAccountOptions { slot: Some(2), alias: Some("live".into()), overwrite: false };
-    let r = t.on(t.cli.add_account(&o)).unwrap();
-    assert!(r.stdout.contains("Cancelled"));
+    let e = t.on(t.cli.add_account(&o)).unwrap_err();
+    assert_eq!(e.kind, NEEDS_CONFIRM);
+    assert!(e.message.contains("Slot 2 holds work@company.com"), "{e}");
     assert_eq!(t.state()["accounts"]["2"]["email"], "work@company.com");
     o.overwrite = true;
     t.on(t.cli.add_account(&o)).unwrap();
     assert_eq!(t.state()["accounts"]["2"]["email"], "you@example.com");
     assert_eq!(t.last_args(), ["add", "--slot", "2", "--alias", "live"]);
+}
+
+/// cswap >= 1.9 asks before an add empties the slot the account lives in, and exits 0 when
+/// told no. The app answered "no" by default and reported that as an added account.
+#[test]
+fn add_into_a_free_slot_reports_the_move_it_was_asked_about() {
+    let t = T::new();
+    let mut o = AddAccountOptions { slot: Some(7), ..Default::default() };
+    let e = t.on(t.cli.add_account(&o)).unwrap_err();
+    assert_eq!(e.kind, NEEDS_CONFIRM);
+    assert_eq!(e.message, "Add you@example.com [personal] to slot 7? It lives in slot 1 now; slot 1 will be emptied.");
+    assert_eq!(t.state()["accounts"]["1"]["email"], "you@example.com");
+    o.overwrite = true;
+    t.on(t.cli.add_account(&o)).unwrap();
+    assert_eq!(t.state()["accounts"]["7"]["email"], "you@example.com");
+    assert!(t.state()["accounts"].get("1").is_none());
 }
 
 #[test]
@@ -330,7 +347,7 @@ fn run_version_reads_the_version_line() {
     let t = T::new();
     let env = t.cli.env();
     let (v, _) = t.on(crate::resolve::run_version(&fake(), &env));
-    assert_eq!(v.as_deref(), Some("0.25.0"));
+    assert_eq!(v.as_deref(), Some("1.9.0"));
     let (v, e) = t.on(crate::resolve::run_version(&t.dir.path().join("nope"), &env));
     assert!(v.is_none());
     assert!(e.is_some());
@@ -342,9 +359,9 @@ fn resolve_prefers_the_settings_path_then_the_env_override() {
     let env = t.cli.env();
     let f = fake().display().to_string();
     let r = t.on(crate::resolve::resolve_cswap(Some(&f), Some("/nope"), &env));
-    assert_eq!((r.source, r.version.as_deref()), (BinarySource::Settings, Some("0.25.0")));
+    assert_eq!((r.source, r.version.as_deref()), (BinarySource::Settings, Some("1.9.0")));
     let r = t.on(crate::resolve::resolve_cswap(None, Some(&f), &env));
-    assert_eq!((r.source, r.version.as_deref()), (BinarySource::Env, Some("0.25.0")));
+    assert_eq!((r.source, r.version.as_deref()), (BinarySource::Env, Some("1.9.0")));
     let missing = t.dir.path().join("cswap-missing").display().to_string();
     let r = t.on(crate::resolve::resolve_cswap(Some(&missing), Some(&f), &env));
     assert_eq!((r.source, r.error.as_deref()), (BinarySource::Settings, Some("File not found")));
@@ -491,14 +508,14 @@ fn native_detects_refreshes_and_remembers_the_live_plan() {
         Event::Binary(b) => Some(b.clone()),
         _ => None,
     });
-    assert_eq!((bin.source, bin.version.as_deref()), (BinarySource::Env, Some("0.25.0")));
+    assert_eq!((bin.source, bin.version.as_deref()), (BinarySource::Env, Some("1.9.0")));
     let st = n.wait_for(loaded);
     assert_eq!(st.payload.as_ref().unwrap().accounts.len(), 5);
     // account 1 has no `plan` (as from cswap < 0.30): the credential file still names it
     assert_eq!(st.plans["you@example.com"].label, "Max 5x");
     assert!(!serde_json::to_string(&st).unwrap().contains("sk-secret"));
     assert!(n.dir.path().join("data/plans.json").exists());
-    assert_eq!(n.native.binary().unwrap().version.as_deref(), Some("0.25.0"));
+    assert_eq!(n.native.binary().unwrap().version.as_deref(), Some("1.9.0"));
 }
 
 #[test]
@@ -588,6 +605,113 @@ fn native_launch_session_uses_the_detected_binary() {
     assert_eq!(r.command, "cswap run 2");
 }
 
+impl N {
+    fn state(&self) -> Value {
+        serde_json::from_slice(&std::fs::read(self.dir.path().join("state.json")).unwrap()).unwrap()
+    }
+    /// Whether the fake's `login` still runs: it touches a file every 50 ms.
+    fn login_beats(&self) -> bool {
+        let read = || std::fs::read_to_string(self.dir.path().join("state.json.login")).unwrap_or_default();
+        let before = read();
+        std::thread::sleep(Duration::from_millis(600));
+        read() != before
+    }
+}
+
+fn take_link(s: &mut SignIn) -> String {
+    wait(std::mem::replace(&mut s.link, Pending::ready(String::new())))
+}
+
+fn take_done(s: &mut SignIn) -> CsResult<SignInResult> {
+    wait(std::mem::replace(&mut s.done, Pending::ready(Err(CswapError::new("Taken", "")))))
+}
+
+#[test]
+fn sign_in_adds_an_account_without_touching_the_live_one() {
+    let n = N::new(None);
+    n.wait_for(loaded);
+    let mut s = n.native.sign_in(None);
+    assert_eq!(take_link(&mut s), "https://claude.ai/oauth/authorize?code=true&state=fake");
+    // A sign-in waits for a person; nothing else may wait for it.
+    assert!(wait(n.native.switch_to("2", false)).unwrap().switched);
+    s.send_code("  new@example.com#SECRET-CODE \n");
+    let r = take_done(&mut s).unwrap();
+    assert_eq!((r.stored, r.message.as_str()), (true, "Added Account 6: new@example.com [personal]"));
+    let st = n.wait_for(|e| loaded(e).filter(|a| a.payload.as_ref().unwrap().accounts.len() == 6));
+    assert_eq!(st.payload.unwrap().active_account_number, Some(2));
+    let log = serde_json::to_string(&n.native.command_log()).unwrap();
+    assert!(log.contains("login") && !log.contains("SECRET"), "the code reached the command log");
+}
+
+#[test]
+fn signing_in_again_renews_only_the_account_asked_for() {
+    let n = N::new(None);
+    n.wait_for(loaded);
+    let mut s = n.native.sign_in(Some("5"));
+    take_link(&mut s);
+    s.send_code("someone@else.com#x");
+    let e = take_done(&mut s).unwrap_err();
+    assert!(e.message.starts_with("You signed in as someone@else.com"), "{e}");
+    let mut s = n.native.sign_in(Some("5"));
+    take_link(&mut s);
+    s.send_code("lapsed@example.com#x");
+    assert!(take_done(&mut s).unwrap().stored);
+    assert_eq!(n.state()["accounts"]["5"]["loginExpiresIn"], 30 * 86400);
+    // the account in use, by the "add" way: cswap exits 0 and stores nothing
+    let mut s = n.native.sign_in(None);
+    take_link(&mut s);
+    s.send_code("you@example.com#x");
+    let r = take_done(&mut s).unwrap();
+    assert!(!r.stored && r.message.contains("was not saved"), "{r:?}");
+}
+
+#[test]
+fn a_refused_code_says_why_and_ends_the_try() {
+    let n = N::new(None);
+    n.wait_for(loaded);
+    let mut s = n.native.sign_in(None);
+    take_link(&mut s);
+    s.send_code("half-a-code");
+    let e = take_done(&mut s).unwrap_err();
+    assert!(e.message.starts_with("That code wasn't accepted.") && e.message.ends_with("Nothing was changed."), "{e}");
+    assert_eq!(n.state()["accounts"].as_object().unwrap().len(), 5);
+}
+
+/// Through the `.cmd` shim on Windows the login is a grandchild, as `claude` is under the
+/// real cswap: killing only the child leaves it running with nobody to talk to.
+#[test]
+fn closing_or_quitting_leaves_no_sign_in_behind() {
+    let n = N::new(None);
+    n.wait_for(loaded);
+    let mut s = n.native.sign_in(None);
+    take_link(&mut s);
+    assert!(n.login_beats(), "the fake login runs while it waits");
+    drop(s);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while n.login_beats() {
+        assert!(Instant::now() < deadline, "still running after the dialog closed");
+    }
+    let mut s = n.native.sign_in(None);
+    take_link(&mut s);
+    n.native.shutdown();
+    while n.login_beats() {
+        assert!(Instant::now() < deadline + Duration::from_secs(10), "still running after the app quit");
+    }
+}
+
+/// Once the code is out cswap may be writing the account: closing the dialog then must not
+/// kill it.
+#[test]
+fn closing_after_the_code_lets_cswap_finish() {
+    let n = N::new(None);
+    n.wait_for(loaded);
+    let mut s = n.native.sign_in(None);
+    take_link(&mut s);
+    s.send_code("new@example.com#x");
+    drop(s);
+    n.wait_for(|e| loaded(e).filter(|a| a.payload.as_ref().unwrap().accounts.len() == 6));
+}
+
 /// The app's convention: one runtime, `start` inside `rt.enter()`, then trait calls from
 /// threads that are in no runtime at all (tray, second launch, router). Any ambient
 /// `tokio::spawn` / `Handle::current()` behind a trait method panics here.
@@ -601,7 +725,7 @@ fn native_trait_methods_work_from_a_plain_thread() {
     std::thread::spawn(move || {
         assert!(tokio::runtime::Handle::try_current().is_err(), "the test thread must be outside any runtime");
         let info = wait(native.detect_binary());
-        assert_eq!(info.version.as_deref(), Some("0.25.0"));
+        assert_eq!(info.version.as_deref(), Some("1.9.0"));
         assert_eq!(wait(native.refresh()).payload.unwrap().accounts.len(), 5);
         assert!(wait(native.switch_to("2", false)).unwrap().switched);
         wait(native.status()).unwrap();

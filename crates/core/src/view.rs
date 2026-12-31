@@ -158,12 +158,17 @@ pub struct LoginExpiry {
     pub tooltip: String,
 }
 
-/// `None` when cswap gave no (readable) expiry: unknown is never "expired".
-pub fn login_expiry(a: &Account, now_ms: i64, offset_secs: i64) -> Option<LoginExpiry> {
+/// `None` when cswap gave no (readable) expiry: unknown is never "expired". `sign_in`: this
+/// account can be signed in to from the app, so the remedy is that, not a terminal.
+pub fn login_expiry(a: &Account, now_ms: i64, offset_secs: i64, sign_in: bool) -> Option<LoginExpiry> {
     let iso = a.login_expires_at.as_deref()?;
     let at = parse_iso_ms(iso)?;
     let when = clock_of(Some(iso), now_ms, offset_secs);
-    let fix = format!("run /login in Claude Code, then cswap add --slot {}", a.number);
+    let fix = if sign_in {
+        "sign in again from this account's menu".to_owned()
+    } else {
+        format!("run /login in Claude Code, then cswap add --slot {}", a.number)
+    };
     let left = at - now_ms;
     Some(if left <= 0 {
         LoginExpiry {
@@ -457,7 +462,7 @@ pub const CONFIG_SPECS: &[ConfigSpec] = &[
     ConfigSpec {
         key: "autoswitch.threshold",
         label: "Threshold",
-        hint: "Switch when the binding 5h/7d window reaches this %. 50–99.9",
+        hint: "Switch when the binding 5h/7d window reaches this %. 40–99.9",
         kind: SpecKind::Number,
     },
     ConfigSpec {
@@ -587,7 +592,7 @@ mod tests {
             login_expires_at: Some(crate::format::iso_from_ms(now + ms)),
             ..Default::default()
         };
-        let chip = |ms: i64| login_expiry(&at(ms), now, 0).unwrap().chip;
+        let chip = |ms: i64| login_expiry(&at(ms), now, 0, false).unwrap().chip;
         let day = 86_400_000;
         assert_eq!(chip(-60_000), Some(("login expired".into(), ChipTone::Danger)));
         assert_eq!(chip(0), Some(("login expired".into(), ChipTone::Danger)), "the very moment counts as gone");
@@ -597,25 +602,25 @@ mod tests {
         assert_eq!(chip(LOGIN_WARN_MS + 60_000), None);
         assert_eq!(chip(20 * day), None);
 
-        let gone = login_expiry(&at(-day), now, 0).unwrap().tooltip;
+        let gone = login_expiry(&at(-day), now, 0, false).unwrap().tooltip;
         assert_eq!(
             gone,
             "Login expired Nov 27 10:00: re-login needed\nrun /login in Claude Code, then cswap add --slot 3"
         );
-        let soon = login_expiry(&at(2 * 3_600_000), now, 0).unwrap().tooltip;
+        let soon = login_expiry(&at(2 * 3_600_000), now, 0, false).unwrap().tooltip;
         assert_eq!(
             soon,
             "Login expires 12:00 (in 2h 0m)\nBefore then: run /login in Claude Code, then cswap add --slot 3"
         );
-        assert_eq!(login_expiry(&at(20 * day), now, 0).unwrap().tooltip, "Login valid until Dec 18 10:00");
+        assert_eq!(login_expiry(&at(20 * day), now, 0, false).unwrap().tooltip, "Login valid until Dec 18 10:00");
     }
 
     #[test]
     fn no_or_unreadable_login_expiry_says_nothing() {
         let a = Account::default();
-        assert_eq!(login_expiry(&a, 0, 0), None);
+        assert_eq!(login_expiry(&a, 0, 0, false), None);
         let a = Account { login_expires_at: Some("someday".into()), ..Default::default() };
-        assert_eq!(login_expiry(&a, 0, 0), None);
+        assert_eq!(login_expiry(&a, 0, 0, false), None);
     }
 
     // TESTED RULE: the shape follows the CONTENT width: narrow below 780, the hero's rings
