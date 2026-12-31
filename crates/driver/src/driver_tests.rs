@@ -612,8 +612,9 @@ impl N {
     fn login_beat(&self) -> String {
         std::fs::read_to_string(self.dir.path().join("state.json.login")).unwrap_or_default()
     }
-    /// Waits until the fake's `login` runs (it writes a file every 50 ms). On a busy machine
-    /// its first beat can take longer than any fixed pause.
+    /// Waits until the fake's `login` runs (it rewrites a file every 50 ms). Empty is not a
+    /// beat: it is also what a read finds halfway through a rewrite, and with a busy disk
+    /// that is most of the time, so two empty reads used to pass for a dead process.
     fn wait_for_login_beat(&self) {
         let before = self.login_beat();
         let deadline = Instant::now() + Duration::from_secs(20);
