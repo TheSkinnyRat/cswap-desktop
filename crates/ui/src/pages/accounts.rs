@@ -127,6 +127,8 @@ struct SignInDlg {
     link: Option<String>,
     code: String,
     copied: bool,
+    /// Put the cursor in the code box: at the start, and after a trip to the browser.
+    focus: bool,
     sent: bool,
     /// Why the last try stored nothing.
     failed: Option<String>,
@@ -135,7 +137,7 @@ struct SignInDlg {
 impl SignInDlg {
     fn start(cx: &Cx, a: Option<Account>) -> Self {
         let run = cx.services.cswap.sign_in(a.as_ref().map(|a| a.number.to_string()).as_deref());
-        SignInDlg { a, run, link: None, code: String::new(), copied: false, sent: false, failed: None }
+        SignInDlg { a, run, link: None, code: String::new(), copied: false, focus: true, sent: false, failed: None }
     }
 }
 
@@ -1893,9 +1895,11 @@ fn sign_in_dialog(ctx: &egui::Context, cx: &mut Cx, t: &Tokens, d: &mut SignInDl
                         if copied {
                             ui.ctx().copy_text(l.clone());
                             d.copied = true;
+                            d.focus = true;
                         }
                         if opened {
                             cx.services.host.open_external(l);
+                            d.focus = true;
                         }
                     }
                 });
@@ -1912,6 +1916,9 @@ fn sign_in_dialog(ctx: &egui::Context, cx: &mut Cx, t: &Tokens, d: &mut SignInDl
                 ui.add_enabled_ui(!d.sent, |ui| {
                     let w = ui.available_width();
                     let r = widgets::input_opts(ui, "Sign-in code", &mut d.code, "", true, w, false);
+                    if std::mem::take(&mut d.focus) {
+                        r.request_focus();
+                    }
                     enter = ready && r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 });
             });
